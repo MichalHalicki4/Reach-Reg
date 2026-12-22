@@ -9,6 +9,13 @@ import geopandas as gpd
 from matplotlib.animation import FuncAnimation
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 from matplotlib.ticker import MaxNLocator
+from matplotlib.lines import Line2D
+import matplotlib.cm as cm
+import matplotlib.colors as mcolors
+import cartopy.crs as ccrs
+import cartopy.io.img_tiles as cimgt
+from cartopy.geodesic import Geodesic
+from shapely.geometry import Point, box, Polygon
 
 
 def prepare_river_data(files, riv_metadata):
@@ -202,7 +209,7 @@ def collect_pkl_data_with_coords(river_name, data_path):
             rs_obj = pickle.load(f)
 
             # 1. Pobieramy szeregi czasowe
-            df_vs = rs_obj.densified_ts[['id_vs', 'vs_chain', 'dt', 'vs_wl']].copy()
+            df_vs = rs_obj.densified_ts[['id_vs', 'vs_chain', 'mission', 'dt', 'vs_wl']].copy()
             df_vs['dt'] = pd.to_datetime(df_vs['dt']).dt.normalize()
             all_ts_frames.append(df_vs)
 
@@ -702,19 +709,624 @@ def animate_river_full_dashboard(start_date, end_date, df_wse, df_wse_u, df_wse_
         plt.show(block=True)
 
 
+def add_scale_bar(ax, length_km=None, location=(0.05, 0.05)):
+    """
+    Adds a custom scale bar in kilometers to a Cartopy axis.
+    """
+    data_crs = ccrs.PlateCarree()
+    lon0, lon1, lat0, lat1 = ax.get_extent(crs=data_crs)
+
+    if length_km is None:
+        gd = Geodesic()
+        dist_m = gd.inverse((lon0, lat0), (lon1, lat0))[0][2]
+        total_km = dist_m / 1000.0
+        target = total_km * 0.18
+        magnitude = 10 ** np.floor(np.log10(target))
+        length_km = int(np.round(target / magnitude) * magnitude)
+        if length_km == 0:
+            length_km = 20
+
+    x_bar_start = lon0 + (lon1 - lon0) * location[0]
+    y_bar = lat0 + (lat1 - lat0) * location[1]
+
+    gd = Geodesic()
+    endpoint = gd.direct((x_bar_start, y_bar), 90, length_km * 1000)[0]
+    x_bar_end = endpoint[0]
+
+    ax.plot([x_bar_start, x_bar_end], [y_bar, y_bar], color='black', linewidth=3,
+            transform=data_crs, zorder=10)
+
+    x_center = (x_bar_start + x_bar_end) / 2.0
+    y_text = y_bar + (lat1 - lat0) * 0.015
+    ax.text(x_center, y_text, f'{length_km} km', color='black', fontsize=10,
+            fontweight='bold', ha='center', va='bottom', transform=data_crs, zorder=10,
+            bbox=dict(boxstyle='square,pad=0.15', facecolor='white', edgecolor='none', alpha=0.7))
+
+
+def animate_single_station_csv(csv_path, df_metadata, start_date, end_date, gdf_river,
+                               river_name="", interval=150, use_anomaly=True,
+                               save_path=None, osm_zoom=8, scale_km=None, fade_days=3):
+    """
+    Animates satellite altimetry observations for a SINGLE station loaded from a CSV path.
+
+    Parameters:
+    -----------
+    csv_path : str
+        Path to CSV file (e.g. '.../Oder_RS13659.csv').
+    df_metadata : pd.DataFrame or gpd.GeoDataFrame
+        DataFrame indexed by station ID (or containing 'id_vs'/'station_id' column)
+        with 'x' and 'y' coordinates (lon, lat) and optionally 'mission'.
+    """
+    # 1. Wyciąganie ID stacji z nazwy pliku (np. 'Oder_RS13659')
+    file_name = os.path.basename(csv_path)
+    base_name = os.path.splitext(file_name)[0]
+    if '_RS' in base_name:
+        vs_id_raw = base_name.split('_RS')[-1]
+    else:
+        vs_id_raw = base_name
+
+    # Konwersja na int / str w zależności od tego, jak id przechowujesz w metadanych
+    try:
+        vs_id = int(vs_id_raw)
+    except ValueError:
+        vs_id = vs_id_raw
+    # 2. Pobranie współrzędnych x, y z metadanych z obsługą typów int/str
+    meta_row = df_metadata[(df_metadata['id'].astype(int) == vs_id) | (df_metadata['id'] == str(vs_id))].iloc[0]
+    x_coord = float(meta_row['x']) if 'x' in meta_row else float(meta_row.geometry.x)
+    y_coord = float(meta_row['y']) if 'y' in meta_row else float(meta_row.geometry.y)
+    mission_name = meta_row.get('mission', 'Altimetry')
+    # 3. Wczytanie danych z pliku CSV
+    df_csv = pd.read_csv(csv_path, sep=';', index_col='Unnamed: 0', parse_dates=True)
+    # Obsługa kolumny daty (szukamy 'date' lub 'dt' lub 'time')
+    # date_col = [c for c in df_csv.columns if c.lower() in ['date', 'dt', 'time']][0]
+    df_csv['dt'] = pd.to_datetime(df_csv.index)
+
+    # Filtrowanie zakresem dat oraz warunkiem n > 0
+    start_dt = pd.to_datetime(start_date)
+    end_dt = pd.to_datetime(end_date)
+    all_dates = pd.date_range(start=start_dt, end=end_dt, freq='D')
+
+    data_start_dt = start_dt - pd.Timedelta(days=fade_days - 1)
+    print(df_csv)
+    # Filtrujemy dane wyłącznie gdzie n > 0 i nie ma wartości NaN w wse
+    df_filtered = df_csv[
+        (df_csv['dt'] >= data_start_dt) &
+        (df_csv['dt'] <= end_dt) &
+        (df_csv['N'] > 0) &
+        (df_csv['wse'].notna())
+        ].copy()
+
+    if df_filtered.empty:
+        print(f"Ostrzeżenie: Brak pomiarów z n > 0 dla stacji {vs_id} w podanym oknie czasowym.")
+        return
+
+    # Przypisanie stałych współrzędnych x, y do ramki
+    df_filtered['x'] = x_coord
+    df_filtered['y'] = y_coord
+
+    # 4. Obliczanie anomalii (wse - średnia ze wszystkich poprawnych pomiarów stacji)
+    if use_anomaly:
+        valid_mean = df_csv[df_csv['N'] > 0]['wse'].mean()
+        df_filtered['color_val'] = df_filtered['wse'] - valid_mean
+        vmax = max(abs(df_filtered['color_val'].min()), abs(df_filtered['color_val'].max()))
+        vmin = -vmax
+        cmap_name = 'coolwarm'
+    else:
+        df_filtered['color_val'] = df_filtered['wse']
+        vmin = df_filtered['color_val'].min()
+        vmax = df_filtered['color_val'].max()
+        cmap_name = 'YlGnBu'
+
+    cmap = cm.get_cmap(cmap_name)
+    norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
+
+    # Marker dopasowany do misji
+    marker_dict = {'S3A': '^', 'S3B': 'v', 'S6A': 's', 'SWOT': 'o'}
+    marker = marker_dict.get(mission_name, 'o')
+
+    # 5. Inicjalizacja Cartopy
+    request = cimgt.OSM()
+    data_crs = ccrs.PlateCarree()
+
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(1, 1, 1, projection=request.crs)
+
+    # Zasięg mapy
+    b = gdf_river.total_bounds
+    dx, dy = b[2] - b[0], b[3] - b[1]
+    buf_x, buf_y = max(dx * 0.1, 0.2), max(dy * 0.1, 0.2)
+    extent = [b[0] - buf_x, b[2] + buf_x, b[1] - buf_y, b[3] + buf_y]
+    ax.set_extent(extent, crs=data_crs)
+
+    # Podkład OSM i podziałka
+    ax.add_image(request, osm_zoom, alpha=0.8)
+    gl = ax.gridlines(draw_labels=True, crs=data_crs, linestyle=':', color='gray', alpha=0.7, zorder=5)
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.xlabel_style = {'size': 9}
+    gl.ylabel_style = {'size': 9}
+
+    add_scale_bar(ax, length_km=scale_km, location=(0.06, 0.06))
+
+    # Wektor rzeki
+    gdf_river.plot(ax=ax, color='#1f78b4', edgecolor='#08306b', linewidth=3,
+                   transform=data_crs, zorder=3)
+
+    # Scatter dla punktu stacji
+    scatter = ax.scatter([], [], s=140, marker=marker, edgecolors='black',
+                         linewidths=0.8, transform=data_crs, zorder=4)
+
+    # Colorbar
+    sm = cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, shrink=0.6, pad=0.08)
+    cbar.set_ticks([vmin, 0, vmax])
+    cbar.set_ticklabels(['Low', 'Mean', 'High'])
+    cbar.ax.tick_params(labelsize=9)
+    cbar.ax.yaxis.set_label_position('left')
+    cbar.set_label('\nRelative WSE Anomaly\n', fontsize=11)
+
+    title = ax.set_title('', fontsize=12, fontweight='bold', pad=20, y=1.02)
+
+    # 6. Pętla aktualizacji klatek (update)
+    def update(frame_date):
+        date_str = frame_date.strftime('%Y-%m-%d')
+
+        window_start = frame_date - pd.Timedelta(days=fade_days - 1)
+        vs_window = df_filtered[(df_filtered['dt'] >= window_start) & (df_filtered['dt'] <= frame_date)].copy()
+
+        if not vs_window.empty:
+            vs_window['age'] = (frame_date - vs_window['dt']).dt.days
+            alpha_weights = np.linspace(1.0, 0.25, fade_days)
+            vs_window['alpha'] = vs_window['age'].map(
+                lambda a: alpha_weights[int(a)] if int(a) < fade_days else 0.0)
+
+            colors = cmap(norm(vs_window['color_val'].values))
+            colors[:, 3] = vs_window['alpha'].values
+
+            edge_colors = np.zeros((len(vs_window), 4))
+            edge_colors[:, 3] = vs_window['alpha'].values
+
+            scatter.set_offsets(np.column_stack((vs_window['x'], vs_window['y'])))
+            scatter.set_facecolors(colors)
+            scatter.set_edgecolors(edge_colors)
+        else:
+            scatter.set_offsets(np.empty((0, 2)))
+
+        title.set_text(f'Station: {vs_id} | River: {river_name} | Date: {date_str}')
+        return scatter, title
+
+    # 7. Wykonanie animacji
+    ani = FuncAnimation(fig, update, frames=all_dates, interval=interval, blit=False)
+
+    if save_path:
+        fps = 1000 // interval if interval >= 10 else 25
+        print(f"Saving station animation to: {save_path}...")
+        try:
+            ani.save(save_path, writer='ffmpeg', fps=fps, dpi=150, codec='mpeg4',
+                     extra_args=['-vcodec', 'mpeg4', '-q:v', '5', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2'])
+            print("Export completed successfully!")
+        except Exception as e:
+            print(f"FFmpeg Error: {e}. Saving as GIF instead...")
+            ani.save(save_path.replace('.mp4', '.gif'), writer='pillow', fps=fps)
+    else:
+        plt.show(block=True)
+
+
+def animate_map_only(start_date, end_date, df_long, gdf_river,
+                     river_name="", interval=150, use_anomaly=True,
+                     save_path=None, osm_zoom=8, scale_km=None,
+                     missions=None, fade_days=3):
+    """
+    Creates an animation of satellite altimetry observations on a Cartopy OSM map
+    with a fading effect over `fade_days`.
+    """
+    # 1. Date range preparation
+    start_dt = pd.to_datetime(start_date)
+    end_dt = pd.to_datetime(end_date)
+    all_dates = pd.date_range(start=start_dt, end=end_dt, freq='D')
+
+    # Mapping missions to markers
+    marker_dict = {
+        'S3A': '^',  # Triangle Up
+        'S3B': 'v',  # Triangle Down
+        'S6A': 's',  # Square
+        'SWOT': 'o'  # Circle
+    }
+
+    # Filter by date range (z uwzględnieniem bufora fade_days wstecz)
+    data_start_dt = start_dt - pd.Timedelta(days=fade_days - 1)
+    df_filtered = df_long[(df_long['dt'] >= data_start_dt) & (df_long['dt'] <= end_dt)].copy()
+
+    if missions is not None:
+        df_filtered = df_filtered[df_filtered['mission'].isin(missions)].copy()
+    else:
+        missions = list(df_filtered['mission'].unique())
+
+    # 2. Value calculation for color mapping
+    if use_anomaly:
+        df_filtered['color_val'] = df_filtered['vs_wl'] - df_filtered['id_vs'].map(
+            df_long.groupby('id_vs')['vs_wl'].mean()
+        )
+        vmax = max(abs(df_filtered['color_val'].min()), abs(df_filtered['color_val'].max()))
+        vmin = -vmax
+        cmap_name = 'coolwarm'
+    else:
+        df_filtered['color_val'] = df_filtered['vs_wl']
+        vmin = df_filtered['color_val'].min()
+        vmax = df_filtered['color_val'].max()
+        cmap_name = 'YlGnBu'
+
+    cmap = cm.get_cmap(cmap_name)
+    norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
+
+    # 3. Figure & Cartopy Map Initialization
+    request = cimgt.OSM()
+    data_crs = ccrs.PlateCarree()
+
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(1, 1, 1, projection=request.crs)
+
+    # Map bounds
+    b = gdf_river.total_bounds
+    dx, dy = b[2] - b[0], b[3] - b[1]
+    buf_x, buf_y = max(dx * 0.1, 0.2), max(dy * 0.1, 0.2)
+    extent = [b[0] - buf_x, b[2] + buf_x, b[1] - buf_y, b[3] + buf_y]
+    ax.set_extent(extent, crs=data_crs)
+
+    # Add OSM Basemap & Gridlines
+    ax.add_image(request, osm_zoom, alpha=0.75)
+    gl = ax.gridlines(draw_labels=True, crs=data_crs, linestyle=':', color='gray', alpha=0.7, zorder=5)
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.xlabel_style = {'size': 9}
+    gl.ylabel_style = {'size': 9}
+
+    # Add S3A tracks
+    if missions is not None:
+        if len(missions) == 1 and 'S3A' in missions:
+            s3a_tracks = gpd.read_file('/Users/michalhalicki/Documents/nauka/dane_gis/sentinel_3a/sentinel3a.shp')
+            s3a_tracks.plot(ax=ax, color='red', label='Sentinel-3A ground track')
+
+    # Add Scale Bar
+    add_scale_bar(ax, length_km=scale_km, location=(0.06, 0.06))
+
+    # Plot river vector
+    gdf_river.plot(ax=ax, color='#1f78b4', edgecolor='#08306b', linewidth=3,
+                   transform=data_crs, zorder=3)
+
+    # Create individual scatter objects for each active mission
+    scatters = {}
+    for m in missions:
+        marker = marker_dict.get(m, 'o')
+        scatters[m] = ax.scatter([], [], s=150, marker=marker, edgecolors='black',
+                                 linewidths=0.6, transform=data_crs, zorder=4)
+
+    # Colorbar
+    sm = cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, shrink=0.6, pad=0.08)
+    cbar.set_ticks([vmin, 0, vmax])
+    cbar.set_ticklabels(['Low', 'Mean', 'High'])
+    cbar.ax.tick_params(labelsize=9)
+    cbar.ax.yaxis.set_label_position('left')
+    cbar.set_label('\nRelative WSE Anomaly\n', fontsize=11)
+
+    # Mission Legend (Shapes)
+    legend_elements = [
+        Line2D([0], [0], marker=marker_dict.get(m, 'o'), color='w', label=m,
+               markerfacecolor='gray', markeredgecolor='black', markersize=10)
+        for m in missions if m in marker_dict
+    ]
+    ax.legend(handles=legend_elements, loc='upper right', title="Missions",
+              framealpha=0.85, fontsize=9, title_fontsize=10)
+
+    # Title
+    title = ax.set_title('', fontsize=13, fontweight='bold', pad=20, y=1.02)
+
+    # 4. Frame update function z efektem Fading-Out
+    def update(frame_date):
+        date_str = frame_date.strftime('%Y-%m-%d')
+
+        # Wyciągamy dane z okna czasowego np. [dzisiaj - 2 dni, dzisiaj]
+        window_start = frame_date - pd.Timedelta(days=fade_days - 1)
+        vs_window = df_filtered[(df_filtered['dt'] >= window_start) & (df_filtered['dt'] <= frame_date)].copy()
+
+        artists = [title]
+
+        if not vs_window.empty:
+            # Obliczamy wiek punktu (0 = dzisiaj, 1 = wczoraj, itd.)
+            vs_window['age'] = (frame_date - vs_window['dt']).dt.days
+
+            # Liniowy spadek alfy: dzisiaj = 1.0, najstarszy dzień w oknie = np. 0.25
+            alpha_weights = np.linspace(1.0, 0.25, fade_days)
+            vs_window['alpha'] = vs_window['age'].map(lambda a: alpha_weights[int(a)] if int(a) < fade_days else 0.0)
+
+        for m, sc in scatters.items():
+            m_window = vs_window[vs_window['mission'] == m] if not vs_window.empty else pd.DataFrame()
+
+            if not m_window.empty:
+                # Kolory z mapy kolorów
+                colors = cmap(norm(m_window['color_val'].values))
+
+                # Nakładamy wyliczoną alfę na kanał alpha koloru RGBA
+                colors[:, 3] = m_window['alpha'].values
+
+                sc.set_offsets(np.column_stack((m_window['x'], m_window['y'])))
+                sc.set_facecolors(colors)
+
+                # Dopasowanie obramowania punktów (edgecolor też blaknie)
+                edge_colors = np.zeros((len(m_window), 4))  # czarne ramki (0,0,0)
+                edge_colors[:, 3] = m_window['alpha'].values
+                sc.set_edgecolors(edge_colors)
+            else:
+                sc.set_offsets(np.empty((0, 2)))
+
+            artists.append(sc)
+
+        title.set_text(f'Altimetry Observations | River: {river_name} | Date: {date_str}')
+        return artists
+
+    # 5. Animation execution / saving
+    ani = FuncAnimation(fig, update, frames=all_dates, interval=interval, blit=False)
+
+    if save_path:
+        fps = 1000 // interval if interval >= 10 else 25
+        print(f"Saving map animation to: {save_path}...")
+        try:
+            ani.save(save_path, writer='ffmpeg', fps=fps, dpi=150, codec='mpeg4',
+                     extra_args=['-vcodec', 'mpeg4', '-q:v', '5', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2'])
+            print("Export completed successfully!")
+        except Exception as e:
+            print(f"FFmpeg Error: {e}. Saving as GIF instead...")
+            ani.save(save_path.replace('.mp4', '.gif'), writer='pillow', fps=fps)
+    else:
+        plt.show(block=True)
+
+
+def animate_map_with_station_buffer(start_date, end_date, df_long, gdf_river, df_metadata,
+                                    focus_station_id, buffer_km=100,
+                                    river_name="", interval=150, use_anomaly=True,
+                                    save_path=None, osm_zoom=8, scale_km=None,
+                                    missions=None, fade_days=3):
+    """
+    Creates an animation of satellite altimetry observations on a Cartopy OSM map,
+    dimming out (alpha=0.5) the basemap and elements outside a given radius (buffer_km)
+    from a focal station (focus_station_id).
+
+    Parameters:
+    -----------
+    focus_station_id : int or str
+        ID of the target station (e.g., 13659 or '13659') used as the center of the 200km buffer.
+    df_metadata : pd.DataFrame or gpd.GeoDataFrame
+        Metadata containing 'id' (or 'id_vs'), 'x', and 'y' coordinates.
+    buffer_km : float
+        Radius of the focal area in kilometers (default: 200).
+    """
+    # 1. Znalezienie współrzędnych stacji docelowej do bufora
+    try:
+        station_id_int = int(focus_station_id)
+    except ValueError:
+        station_id_int = focus_station_id
+
+    # Identyfikacja w metadanych
+    meta_match = df_metadata[
+        (df_metadata['id'].astype(str) == str(focus_station_id)) |
+        (df_metadata['id'] == station_id_int)
+        ]
+
+    if meta_match.empty:
+        raise ValueError(f"Nie znaleziono stacji o ID {focus_station_id} w df_metadata.")
+
+    meta_row = meta_match.iloc[0]
+    focus_x = float(meta_row['x']) if 'x' in meta_row else float(meta_row.geometry.x)
+    focus_y = float(meta_row['y']) if 'y' in meta_row else float(meta_row.geometry.y)
+
+    # 2. Przygotowanie zakresem dat i przefiltrowanie danych
+    start_dt = pd.to_datetime(start_date)
+    end_dt = pd.to_datetime(end_date)
+    all_dates = pd.date_range(start=start_dt, end=end_dt, freq='D')
+
+    marker_dict = {'S3A': '^', 'S3B': 'v', 'S6A': 's', 'SWOT': 'o'}
+
+    data_start_dt = start_dt - pd.Timedelta(days=fade_days - 1)
+    df_filtered = df_long[(df_long['dt'] >= data_start_dt) & (df_long['dt'] <= end_dt)].copy()
+
+    if missions is not None:
+        df_filtered = df_filtered[df_filtered['mission'].isin(missions)].copy()
+    else:
+        missions = list(df_filtered['mission'].unique())
+
+    # 3. Obliczanie anomalii dla skali kolorów
+    if use_anomaly:
+        df_filtered['color_val'] = df_filtered['vs_wl'] - df_filtered['id_vs'].map(
+            df_long.groupby('id_vs')['vs_wl'].mean()
+        )
+        vmax = max(abs(df_filtered['color_val'].min()), abs(df_filtered['color_val'].max()))
+        vmin = -vmax
+        cmap_name = 'coolwarm'
+    else:
+        df_filtered['color_val'] = df_filtered['vs_wl']
+        vmin = df_filtered['color_val'].min()
+        vmax = df_filtered['color_val'].max()
+        cmap_name = 'YlGnBu'
+
+    cmap = cm.get_cmap(cmap_name)
+    norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
+
+    # 4. Inicjalizacja Cartopy i zdefiniowanie bufora Geodesic
+    request = cimgt.OSM()
+    data_crs = ccrs.PlateCarree()
+
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(1, 1, 1, projection=request.crs)
+
+    # Zasięg mapy
+    b = gdf_river.total_bounds
+    dx, dy = b[2] - b[0], b[3] - b[1]
+    buf_x, buf_y = max(dx * 0.1, 0.2), max(dy * 0.1, 0.2)
+    extent = [b[0] - buf_x, b[2] + buf_x, b[1] - buf_y, b[3] + buf_y]
+    ax.set_extent(extent, crs=data_crs)
+
+    # DODANIE PODKŁADU OSM ZE STALE USTAWIONYM LOW ZORDER
+    ax.add_image(request, osm_zoom, zorder=0, alpha=0.75)
+
+    # --- TWORZENIE I RYSEOWANIE MASKI (POPRAWIONE) ---
+    gd = Geodesic()
+    circle_pts = []
+    # Rysujemy okrąg co 2 stopnie azymutu
+    for azimuth in range(0, 360, 2):
+        res = gd.direct((focus_x, focus_y), azimuth, buffer_km * 1000.0)
+        # res to ndarray: [[lon, lat, back_azimuth]]
+        lon, lat = res[0][0], res[0][1]
+        circle_pts.append((lon, lat))
+
+    circle_poly = Polygon(circle_pts)
+
+    # Tworzymy duży kwadrat wokół aktualnego extentu mapy
+    outer_box = box(extent[0] - 15, extent[2] - 15, extent[1] + 15, extent[3] + 15)
+
+    # Maska odwrotna (kwadrat minus koło)
+    dimming_mask = outer_box.difference(circle_poly)
+
+    # Używamy Cartopy Feature / add_geometries z wymuszonym zorder=2.5 (nad OSM, pod rzeką)
+    # 1. Półprzezroczysty szary/biały filtr na zewnątrz bufora
+    ax.add_geometries(
+        [dimming_mask],
+        crs=data_crs,
+        facecolor='white',
+        edgecolor='none',
+        alpha=0.65,
+        zorder=10
+    )
+
+    # 2. Obrys samego bufora
+    ax.add_geometries(
+        [circle_poly],
+        crs=data_crs,
+        facecolor='none',
+        edgecolor='black',
+        linestyle='--',
+        linewidth=1.5,
+        zorder=2.6
+    )
+
+    # Rysowanie rzeki (zorder=3, nad maską)
+    gdf_river.plot(ax=ax, color='#1f78b4', edgecolor='#08306b', linewidth=3,
+                   transform=data_crs, zorder=3)
+
+    # Dodanie punktu centralnej stacji dla wyróżnienia (gwiazdka lub duży punkt)
+    ax.scatter(focus_x, focus_y, s=150, marker='o', color='white', edgecolors='black',
+               linewidths=1.0, transform=data_crs, zorder=3.5, label=f'Focus RS_{focus_station_id}')
+
+    # Gridlines i Scalebar
+    gl = ax.gridlines(draw_labels=True, crs=data_crs, linestyle=':', color='gray', alpha=0.7, zorder=5)
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.xlabel_style = {'size': 9}
+    gl.ylabel_style = {'size': 9}
+
+    add_scale_bar(ax, length_km=scale_km, location=(0.06, 0.06))
+
+    # Obiekty scatter dla poszczególnych misji
+    scatters = {}
+    for m in missions:
+        marker = marker_dict.get(m, 'o')
+        scatters[m] = ax.scatter([], [], s=150, marker=marker, edgecolors='black',
+                                 linewidths=0.6, transform=data_crs, zorder=4)
+
+    # Colorbar po lewej stronie
+    sm = cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, shrink=0.6, pad=0.08)
+    cbar.set_ticks([vmin, 0, vmax])
+    cbar.set_ticklabels(['Low', 'Mean', 'High'])
+    cbar.ax.tick_params(labelsize=9)
+    cbar.ax.yaxis.set_label_position('left')
+    cbar.set_label('\nRelative WSE Anomaly\n', fontsize=11)
+
+    # Legenda misji + stacji
+    legend_elements = [
+        Line2D([0], [0], marker=marker_dict.get(m, 'o'), color='w', label=m,
+               markerfacecolor='gray', markeredgecolor='black', markersize=10)
+        for m in missions if m in marker_dict
+    ]
+    legend_elements.append(
+        Line2D([0], [0], marker='o', color='w', label=f'RS_{focus_station_id}',
+               markerfacecolor='white', markeredgecolor='black', markersize=12)
+    )
+    leg = ax.legend(handles=legend_elements, loc='upper right', title="Missions",
+                    framealpha=0.95, fontsize=9, title_fontsize=10)
+    leg.set_zorder(15)
+
+    title = ax.set_title('', fontsize=12, fontweight='bold', pad=20, y=1.02)
+
+    # 5. Funkcja update z zachowanym Fading-Out
+    def update(frame_date):
+        date_str = frame_date.strftime('%Y-%m-%d')
+
+        window_start = frame_date - pd.Timedelta(days=fade_days - 1)
+        vs_window = df_filtered[(df_filtered['dt'] >= window_start) & (df_filtered['dt'] <= frame_date)].copy()
+
+        artists = [title]
+
+        if not vs_window.empty:
+            vs_window['age'] = (frame_date - vs_window['dt']).dt.days
+            alpha_weights = np.linspace(1.0, 0.25, fade_days)
+            vs_window['alpha'] = vs_window['age'].map(lambda a: alpha_weights[int(a)] if int(a) < fade_days else 0.0)
+
+        for m, sc in scatters.items():
+            m_window = vs_window[vs_window['mission'] == m] if not vs_window.empty else pd.DataFrame()
+
+            if not m_window.empty:
+                colors = cmap(norm(m_window['color_val'].values))
+                colors[:, 3] = m_window['alpha'].values
+
+                sc.set_offsets(np.column_stack((m_window['x'], m_window['y'])))
+                sc.set_facecolors(colors)
+
+                edge_colors = np.zeros((len(m_window), 4))
+                edge_colors[:, 3] = m_window['alpha'].values
+                sc.set_edgecolors(edge_colors)
+            else:
+                sc.set_offsets(np.empty((0, 2)))
+
+            artists.append(sc)
+
+        title.set_text(f'Altimetry Observations (RS_{focus_station_id}) | Date: {date_str}')
+        return artists
+
+    # 6. Generowanie i zapis
+    ani = FuncAnimation(fig, update, frames=all_dates, interval=interval, blit=False)
+
+    if save_path:
+        fps = 1000 // interval if interval >= 10 else 25
+        print(f"Saving map animation with buffer mask to: {save_path}...")
+        try:
+            ani.save(save_path, writer='ffmpeg', fps=fps, dpi=150, codec='mpeg4',
+                     extra_args=['-vcodec', 'mpeg4', '-q:v', '5', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2'])
+            print("Export completed successfully!")
+        except Exception as e:
+            print(f"FFmpeg Error: {e}. Saving as GIF instead...")
+            ani.save(save_path.replace('.mp4', '.gif'), writer='pillow', fps=fps)
+    else:
+        plt.show(block=True)
+
+
+
 # river = 'Oder'
-river = 'Missouri'
-data_csv_path = '/Users/michalhalicki/Documents/nauka/projekty/NAWA_BEKKER/Bekker_preds/reach_reg_results/results/timeseries/'
+river = 'Oder'
+data_csv_path = '/Users/michalhalicki/Documents/nauka/projekty/NAWA_BEKKER_2025/Bekker_preds/reach_reg_results/results/timeseries/'
 pattern = os.path.join(data_csv_path, f"{river}_RS*.csv")
 river_ts_list = glob.glob(pattern)
 riv_metadata_df = pd.read_csv(f'{data_csv_path}{river}_metadata_no_gdata.csv', sep=';')
 df_WSE, df_WSE_U, df_META = prepare_river_data(river_ts_list, riv_metadata_df)
 station_means = df_WSE.mean(axis=0)
 df_WSE_AMP = df_WSE - station_means
-data_pkl_path = '/Users/michalhalicki/Documents/nauka/projekty/NAWA_BEKKER/Bekker_preds/reach_reg_results/results/rs_stations/'
+data_pkl_path = '/Users/michalhalicki/Documents/nauka/projekty/NAWA_BEKKER_2025/Bekker_preds/reach_reg_results/results/rs_stations/'
 # df_res = collect_pkl_data(river, data_pkl_path)
 df_res = collect_pkl_data_with_coords(river, data_pkl_path)
-riv_path = f'/Users/michalhalicki/Documents/nauka/projekty/NAWA_BEKKER/Bekker_Python_clean/data/rivers/{river}_object.pkl'
+riv_path = f'/Users/michalhalicki/Documents/nauka/projekty/NAWA_BEKKER_2025/Bekker_Python_clean/data/rivers/{river}_object.pkl'
 with open(riv_path, "rb") as f:
     curr_riv = pickle.load(f)
 gdf_riv = curr_riv.gdf.copy()
@@ -724,7 +1336,59 @@ animate_river_full_dashboard('2024-04-01', '2024-09-01', df_WSE, df_WSE_U, df_WS
 # animate_river_full_dashboard('2024-04-01', '2024-09-01', df_WSE, df_WSE_U, df_WSE_AMP, df_META, df_res, gdf_riv, river, gdf_w, interval=100, save_path=f'/Users/michalhalicki/Desktop/{river}_profile.mp4')
 # animate_river_full_dashboard('2024-08-01', '2024-11-01', df_WSE, df_WSE_U, df_WSE_AMP, df_META, df_res, gdf_riv, river, gdf_w, '23404', interval=150, polish=True, save_path=f'/Users/michalhalicki/Desktop/{river}_profile_pl.mp4')
 
-fig, ax = plt.subplots()
-ax.plot(df_META['chain'], df_META['mean'])
-ax.grid()
-plt.show(block=True)
+# fig, ax = plt.subplots()
+# ax.plot(df_META['chain'], df_META['mean'])
+# ax.grid()
+# plt.show(block=True)
+
+do_plot_entire_river_map = False
+if do_plot_entire_river_map:
+    missions = ['S3A']
+    # missions = ['S3A', 'S3B', 'SWOT']
+    # Wywołanie dla anomalii (rekomendowane – dobrze widać "przemieszczanie się" fal wysokie/niskie)
+    animate_map_only(
+        start_date='2024-09-01',
+        end_date='2024-11-01',
+        df_long=df_res,
+        gdf_river=gdf_riv,
+        # gdf_world=gdf_w,
+        river_name=river,
+        interval=200,
+        use_anomaly=True,
+        save_path=f'/Users/michalhalicki/Desktop/{river}_map_{"_".join(missions)}.mp4',
+        missions=missions
+    )
+
+do_plot_map_with_buffer = True
+if do_plot_map_with_buffer:
+    missions = ['S3A', 'S3B', 'SWOT']
+    rs_id = 45935
+    animate_map_with_station_buffer(
+        start_date='2024-09-01',
+        end_date='2024-11-01',
+        df_long=df_res,
+        gdf_river=gdf_riv,
+        df_metadata=riv_metadata_df,
+        focus_station_id=rs_id,
+        river_name=river,
+        interval=200,
+        use_anomaly=True,
+        # save_path=f'/Users/michalhalicki/Desktop/{river}_map_{"_".join(missions)}_RS_{rs_id}.mp4',
+        buffer_km=75,
+        missions=missions)
+
+do_plot_single_station = False
+if do_plot_single_station:
+    missions = ['S3A', 'S3B', 'SWOT']
+    rs_id = 45935
+    single_csv = [x for x in river_ts_list if str(rs_id) in x][0]
+    animate_single_station_csv(
+        csv_path=single_csv,
+        df_metadata=riv_metadata_df,  # Ramka z metadanymi zawierająca id_vs oraz x, y
+        start_date='2024-09-01',
+        end_date='2024-11-01',
+        gdf_river=gdf_riv,
+        river_name="Oder",
+        interval=200,
+        save_path=f'/Users/michalhalicki/Desktop/{river}_map_RS_{rs_id}_anim.mp4',
+    )
