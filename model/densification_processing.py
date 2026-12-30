@@ -137,7 +137,8 @@ def densify_wl_with_gdata(vs_id, cfg, riv_object, loaded_stations, loaded_gauges
         return None
 
     # Gauge Integration
-    adjusted_gauge_data = rs.adjust_gauge_data_to_vs_by_regr(loaded_gauges[gauge_id].wl_df, gauge_chain)
+    adjusted_gauge_data = rs.adjust_gauge_data_to_vs(
+        loaded_gauges[gauge_id].wl_df, gauge_chain, method='mean_offset')
     rs.densified_ts = s_utils.juxtapose_gauge_to_densified_wl(adjusted_gauge_data, rs.densified_ts)
     rs.get_closest_in_situ_daily_wl(adjusted_gauge_data, rs.wl.index.min(), rs.wl.index.max())
 

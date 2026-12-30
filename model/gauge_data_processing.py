@@ -239,6 +239,67 @@ def download_ganges_insitu_data(cfg, riv_obj, t1, res_dir):
     return gauges_on_river_dict
 
 
+def download_blue_nile_insitu_data(cfg, riv_obj, t1, res_dir):
+    """
+    Processes Blue Nile in-situ data from a local Excel file.
+    Coordinates are provided in UTM 36N (EPSG:32636).
+    """
+    filepath = os.path.join(res_dir, f'gauge_at_{cfg.river_name}.pkl')
+    if os.path.exists(filepath):
+        with open(filepath, "rb") as f:
+            return pickle.load(f)
+
+    data_path = cfg.river_metadata.get('local_data_path')
+    df = pd.read_excel(data_path, header=None)
+
+    stations = pd.DataFrame({
+        'name': df.iloc[1, 1:8].values,
+        'northing': pd.to_numeric(df.iloc[2, 1:8], errors='coerce').values,
+        'easting': pd.to_numeric(df.iloc[3, 1:8], errors='coerce').values
+    })
+    stations['id'] = range(1, len(stations) + 1)
+
+    insitu_gdf = gpd.GeoDataFrame(
+        stations,
+        geometry=gpd.points_from_xy(stations.easting, stations.northing),
+        crs="EPSG:32636"
+    ).to_crs(riv_obj.gdf.crs)
+
+    insitu_gdf[['X', 'Y']] = np.column_stack([
+        insitu_gdf.to_crs(4326).geometry.x,
+        insitu_gdf.to_crs(4326).geometry.y
+    ])
+
+    selected_gauges = sc.select_gauges_from_river(insitu_gdf, riv_obj, 5000)
+    selected_gauges = sc.get_chainages_for_all_gauges(selected_gauges, riv_obj)
+
+    dates = pd.to_datetime(df.iloc[4:, 0], errors='coerce')
+    gauges_on_river_dict = {}
+
+    for index, row in selected_gauges.iterrows():
+        col = int(row['id'])
+        curr_data = pd.DataFrame({
+            'date': dates.values,
+            'stage': pd.to_numeric(df.iloc[4:, col], errors='coerce').values
+        }).dropna(subset=['date'])
+
+        curr_data = curr_data.loc[curr_data['date'] >= pd.Timestamp(t1)].copy()
+
+        gauge = GaugeStation(
+            row['X'], row['Y'], row['id'], cfg.river_name,
+            row['chainage'], 'm', 'D'
+        )
+        gauge.upload_wl(curr_data)
+        gauges_on_river_dict[row['id']] = gauge
+
+        print(f"Loaded {row['name']}: {curr_data['stage'].notna().sum()} observations")
+
+    with open(filepath, "wb") as f:
+        pickle.dump(gauges_on_river_dict, f)
+
+    return gauges_on_river_dict
+
+
 def download_in_situ_data(cfg, riv_obj, t_1, dir_g_data):
     """
     Main router function for in-situ data retrieval.
@@ -249,6 +310,8 @@ def download_in_situ_data(cfg, riv_obj, t_1, dir_g_data):
         return download_ganges_insitu_data(cfg, riv_obj, t_1, dir_g_data)
     elif cfg.river_name.replace('õ', 'o') in ['Solimoes', 'Amazon']:
         return download_ana_insitu_data(cfg, riv_obj, t_1, dir_g_data)
+    elif cfg.river_name == 'Blue Nile':
+        return download_blue_nile_insitu_data(cfg, riv_obj, t_1, dir_g_data)
     else:
         return download_in_situ_data_dahiti(cfg, riv_obj, t_1, dir_g_data)
     return None

@@ -1,0 +1,51 @@
+{
+    "river_name": "Blue Nile",
+    "validate_with_gauge": false,
+    "target_rs_id_v1": 42305,
+    "target_rs_id_v2": 24222500021,
+    "river_metadata": {
+        "river": "Blue Nile, River",
+        "insitu_query_name": "Blue Nile",
+        "local_data_path": "/Users/michalhalicki/Documents/nauka/metody/Reach_Reg_method/data/external/gauge_data_ali_BN2026_Updated.xlsx",
+        "up_reach": 17249700041,
+        "dn_reach": 17241000011,
+        "country": "sudan",
+        "metrical_crs": "ESRI:102022",
+        "vs_with_neight_dams": [
+            17075,
+            17245100071,
+            46402,
+            17245500011,
+            13645,
+            17245500021,
+            17701,
+            17245500031,
+            48510,
+            17247100011
+        ],
+        "sword_river_file": "/Users/michalhalicki/Documents/nauka/dane_gis/SWORD_v17b_shp/AF/af_sword_reaches_hb17_v17b.shp",
+        "river_tributary_reaches": [
+        ],
+        "gauge_dist_threshold": 15
+    },
+    "model_configs": {
+        "amp_thres": 1,
+        "rmse_thres": 10,
+        "single_rmse_thres": 0.2,
+        "itpd_method": "linear",
+        "buffer": 300,
+        "corr_thres": 0.75,
+        "bottom": 0.1
+    },
+    "temporal_range": {
+        "t1": "2023-07-11 00:00",
+        "t2": "2026-11-01 00:00"
+    },
+    "dahiti_collections": [
+
+    ],
+    "RiverSP_version": "D",
+    "v17_translator_dir": "/Users/michalhalicki/Desktop/sword_v17b_rename_backup/AF_ReachIDs_v17b_vs_v16.csv",
+    "data_provider": "dahiti"
+
+}

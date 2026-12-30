@@ -95,6 +95,9 @@ def prepare_vs_stations_for_river(cfg, riv_obj, t1, t2, res_dir, loaded_gauges={
                 loaded_gauges[vs.neigh_g_dn].sampling,
                 vel
             )
+        else:
+            print(vs.id, f'No gauges made it through the procedure')
+            raise ValueError
         vs_objects.append(vs)
 
     # Final saving and sorting

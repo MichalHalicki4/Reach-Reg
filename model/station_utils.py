@@ -471,12 +471,12 @@ def get_odr_regression_coeffs(regr_df, str1, str2):
     r2 = 1.0 if ss_total == 0 else 1 - (ss_residual / ss_total)
     reduced_chi_sq = output.res_var
     results = {
-        'a': round(a, 3),
-        'b': round(b, 3),
-        'a_std_err': round(a_std_err, 3),
-        'b_std_err': round(b_std_err, 3),
-        'r2': round(r2, 3),
-        'reduced_chi_sq': round(reduced_chi_sq, 3),
+        'a': round(a, 7),
+        'b': round(b, 7),
+        'a_std_err': round(a_std_err, 7),
+        'b_std_err': round(b_std_err, 7),
+        'r2': round(r2, 7),
+        'reduced_chi_sq': round(reduced_chi_sq, 7),
         'commons': len(regr_df)
     }
     return results['a'], results['b'], results['r2'], results['commons']
@@ -618,9 +618,7 @@ def get_linear_regression_coeffs_btwn_stations(st_low_chain, st_high_chain, res_
 
     len_common = len(common_indices)
 
-    # 4. Zwracanie wyników (zgodnie z poprzednią strukturą + nowe parametry)
-    return round(a, 3), round(b, 3), round(r2, 3), round(rmse, 4), len_common, round(a_err, 4), round(b_err, 4), round(
-        cov_tc, 6)
+    return a, b, r2, rmse, len_common, a_err, b_err, cov_tc
 
 
 def _apply_regression(known_wse: float, known_station_id: int, reg_row: Dict[str, Any]) -> float:

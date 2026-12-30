@@ -1123,29 +1123,43 @@ class ReferenceStation(VirtualStation):
         ts = gauge_meas['shifted_wl'].loc[(gauge_meas.index > t1) & (gauge_meas.index < t2)]
         self.closest_in_situ_daily_wl = ts.resample('D').mean()
 
-    def adjust_gauge_data_to_vs_by_regr(self, gauge_meas, g_chain, bottom_thres=0.1, vel_df=pd.DataFrame()):
+    def adjust_gauge_data_to_vs(self, gauge_meas, g_chain, method='median_offset', bottom_thres=0.1,
+                                vel_df=pd.DataFrame()):
         """
         Adjusts the WSE values from the Gauge Station (GS) to the height of the Virtual
-        Station (VS) using the regression coefficients derived from their juxtaposed
-        measurements. It also applies a time shift.
+        Station (VS) using either a constant vertical datum offset ('median_offset', 'mean_offset')
+        or linear regression coefficients ('regr') derived from their juxtaposed measurements.
+        It also applies a time shift.
 
         The time shift is calculated either using a velocity curve ('vel_df') or the
         simplified Manning's equation (using 'self.c' and mean slope).
 
         :param gauge_meas: Raw GS time series data.
         :param g_chain: Chainage of the Gauge Station.
+        :param method: Alignment method: 'median_offset', 'mean_offset', or 'regr'.
         :param bottom_thres: Factor for bottom estimation (used if Manning's is applied).
         :param vel_df: Optional velocity rating curve.
         :returns: The DataFrame of GS measurements, adjusted for WSE and time-shifted to the VS location.
         """
         gauge_meas = copy.deepcopy(gauge_meas)
-        # time_diff = pd.to_timedelta((self.neigh_g_up_chain - self.chainage) / self.speed_ms, unit='s')
         gauge_meas = gauge_meas.loc[self.juxtaposed_wl['dt'].min(): self.juxtaposed_wl['dt'].max()]
-        a, b, r2, num_of_meas = s_utils.get_regression_coeffs_from_df(
-            self.juxtaposed_wl.dropna(subset=['vs_wl', 'g_wl'], how='any'), 'vs_wl', 'g_wl')
-        gauge_meas['shifted_wl'] = a * gauge_meas['stage'] + b
+        df_jux = self.juxtaposed_wl.dropna(subset=['vs_wl', 'g_wl'], how='any')
+
+        if method == 'regr':
+            a, b, r2, num_of_meas = s_utils.get_regression_coeffs_from_df(df_jux, 'vs_wl', 'g_wl')
+            gauge_meas['shifted_wl'] = a * gauge_meas['stage'] + b
+        elif method == 'median_offset':
+            offset = (df_jux['vs_wl'] - df_jux['g_wl']).median()
+            gauge_meas['shifted_wl'] = gauge_meas['stage'] + offset
+        elif method == 'mean_offset':
+            offset = (df_jux['vs_wl'] - df_jux['g_wl']).mean()
+            gauge_meas['shifted_wl'] = gauge_meas['stage'] + offset
+        else:
+            raise ValueError(f"Unsupported method='{method}'. Use 'regr', 'median_offset', or 'mean_offset'.")
+
         gauge_meas.loc[:, 'vs_chain'] = g_chain
         gauge_meas.loc[:, 'dt'] = pd.to_datetime(gauge_meas.index)
+
         if len(vel_df) > 0:
             gauge_meas = self.calculate_shifted_time_by_curve(gauge_meas, vel_df)
         else:
@@ -1159,7 +1173,7 @@ class ReferenceStation(VirtualStation):
             gauge_meas['bottom_height'] = bottom_height
             gauge_meas['waterdepth'] = gauge_meas['shifted_wl'] - gauge_meas['bottom_height']
             gauge_meas['velocity'] = (1 / self.c * gauge_meas['waterdepth'] ** (2 / 3) * (
-                        gauge_meas['slope_to_ds'] / 1000) ** (1 / 2)) * 5 / 3
+                    gauge_meas['slope_to_ds'] / 1000) ** (1 / 2)) * 5 / 3
             gauge_meas['time_diff'] = pd.to_timedelta(
                 (g_chain - self.chainage) / gauge_meas['velocity'], unit='s')
             gauge_meas['shifted_time'] = pd.to_datetime(gauge_meas['dt']) + gauge_meas['time_diff']
